@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Living ASCII Portrait</title>
+    <style>
+        html,
+        body {
+            margin: 0;
+            height: 100%;
+            background: #08090b;
+            overflow: hidden;
+        }
+
+        canvas {
+            display: block;
+            width: 100vw;
+            height: 100vh;
+            cursor: crosshair;
+            touch-action: none;
+        }
+
+        #hint {
+            position: fixed;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            text-align: center;
+            padding: 10px 12px;
+            background: #08090be6;
+            font: 13px Consolas, monospace;
+            color: #a9aeb8;
+            pointer-events: none;
+            transition: opacity 1s;
+        }
+    </style>
+</head>
+
+<body>
+    <canvas id="c"></canvas>
+    <div id="hint">move: push letters &nbsp; scroll: zoom &nbsp; drag: pan &nbsp; tap: ripple &nbsp; double-click: reset
+        &nbsp; R: replay &nbsp; C: colour</div>
+
+    <!-- The photo is stored as text in photo.js. Keep both files in the same folder. -->
+    <script>
+        window.addEventListener("load", () => {
+
+            /* ============ 1. SETTINGS - play with these ============ */
+            const COLS = 330;    // letters per row. More = sharper face, but slower
+            const RAMP = " .,:;i1tfLCG08#@"; // dark -> bright letters
+            const RADIUS = 24;     // how far the cursor reaches (in letters)
+            const PUSH = 9;      // how far letters move away (keep below half of RADIUS)
+            const FOLLOW = 0.06;   // how fast the effect follows the cursor. Lower = slower
+            const EASE = 0.05;   // how fast each letter moves. Lower = slower, smoother
+            const ZOOM_EASE = 0.07;   // how fast zoom and drag glide
+            const RIPPLE_SPEED = 0.45; // how fast the tap ripple spreads
+            const RIPPLE_PUSH = 6;    // how strong the tap ripple is
+            const RAIN_TIME = 2600;   // intro length in ms
+            const COLOURS = ["#f3f1ff", "#5dff9b", "#ffc46b"]; // press C to switch
+            const CELL_H = 1.45;   // a letter is taller than it is wide
+
+            /* ============ 2. SETUP ============ */
+            const canvas = document.getElementById("c");
+            const ctx = canvas.getContext("2d");
+            const hint = document.getElementById("hint");
+            const LEVELS = RAMP.length;
+            let W, H, colour = 0, rows = 0, letters = [], startTime = 0;
+            let base = 1;                                   // size of one letter at zoom 1
+            const view = {x: 0, y: 0, zoom: 1};         // what we see now
+            const target = {x: 0, y: 0, zoom: 1};         // where we glide to
+            const mouse = {x: 0, y: 0, on: false};       // the real cursor (screen pixels)
+            const soft = {x: 0, y: 0, power: 0};        // slow copy that glides behind the cursor
+            let ripples = [];                              // one entry per tap
+
+            /* ============ 3. PHOTO -> LETTERS ============ */
+            // Shrink the photo so 1 pixel = 1 letter, then use its brightness to pick one.
+            function photoToLetters(img) {
+                rows = Math.round(COLS * (img.height / img.width) / CELL_H);
+                const small = document.createElement("canvas");
+                small.width = COLS; small.height = rows;
+                const s = small.getContext("2d");
+                s.imageSmoothingQuality = "high";
+                s.drawImage(img, 0, 0, COLS, rows);
+                const px = s.getImageData(0, 0, COLS, rows).data;
+
+                letters = [];
+                for (let r = 0; r < rows; r++) {
+                    for (let c = 0; c < COLS; c++) {
+                        const i = (r * COLS + c) * 4;
+                        const light = (0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2]) / 255 * (px[i + 3] / 255);
+                        const level = Math.min(LEVELS - 1, Math.floor(light * LEVELS));
+                        if (level < 1) continue;                  // black = draw nothing
+                        letters.push({
+                            hx: c, hy: r * CELL_H,                  // home position
+                            dx: 0, dy: 0,                           // how far it is from home now
+                            level, glyph: level,
+                            delay: (r / rows) * RAIN_TIME + Math.random() * 450, // top rows land first
+                            drop: 8 + Math.random() * 30            // how high it falls from
+                        });
+                    }
+                }
+            }
+
+            /* ============ 4. LETTER STAMPS ============ */
+            // Drawing 25,000 texts per frame is slow, so draw each letter ONCE
+            // on a hidden canvas and stamp copies of it.
+            const stamps = document.createElement("canvas");
+            const SW = 22, SH = Math.round(SW * CELL_H);
+            function makeStamps() {
+                stamps.width = SW * LEVELS; stamps.height = SH;
+                const t = stamps.getContext("2d");
+                t.font = "900 36px Consolas, 'Courier New', monospace";
+                t.textAlign = "center"; t.textBaseline = "middle";
+                t.fillStyle = COLOURS[colour];
+                for (let n = 1; n < LEVELS; n++) {
+                    t.globalAlpha = 0.35 + 0.65 * n / (LEVELS - 1); // dark letters are dimmer too
+                    t.fillText(RAMP[n], n * SW + SW / 2, SH / 2, SW);
+                    t.strokeStyle = COLOURS[colour]; t.lineWidth = 1.2;
+                    t.strokeText(RAMP[n], n * SW + SW / 2, SH / 2, SW); // thicker = brighter
+                }
+            }
+
+            /* ============ 5. SCREEN SIZE ============ */
+            function resize() {
+                const d = Math.min(window.devicePixelRatio || 1, 2);
+                W = innerWidth; H = innerHeight;
+                canvas.width = W * d; canvas.height = H * d;
+                ctx.setTransform(d, 0, 0, d, 0, 0);
+                base = Math.min(W * 0.96 / COLS, H * 0.97 / (rows * CELL_H));
+                resetView(); Object.assign(view, target);
+            }
+            function resetView() {
+                target.zoom = 1;
+                target.x = (W - COLS * base) / 2;
+                target.y = H - rows * CELL_H * base;          // stand on the bottom edge
+            }
+            function replay() {startTime = performance.now(); ripples = []; for (const p of letters) p.dx = p.dy = 0;}
+
+            /* ============ 6. ANIMATION LOOP ============ */
+            let last = 0;
+            function frame(now) {
+                const step = Math.min(3, (now - last) / 16.67); last = now; // same speed on 60 or 144 Hz
+                const glide = 1 - Math.pow(1 - ZOOM_EASE, step);
+                for (const k in view) view[k] += (target[k] - view[k]) * glide;
+
+                ctx.fillStyle = "#08090b";
+                ctx.fillRect(0, 0, W, H);
+
+                const size = base * view.zoom, w = size * 1.04, h = size * CELL_H * 1.04;
+                const t = now - startTime;
+
+                // the soft cursor glides after the real one, and its power fades in and out
+                const follow = 1 - Math.pow(1 - FOLLOW, step), ease = 1 - Math.pow(1 - EASE, step);
+                soft.x += (mouse.x - soft.x) * follow;
+                soft.y += (mouse.y - soft.y) * follow;
+                soft.power += ((mouse.on ? 1 : 0) - soft.power) * follow;
+                const mx = (soft.x - view.x) / size, my = (soft.y - view.y) / size; // in letter units
+                const shrink = 1 / Math.sqrt(view.zoom);      // smaller push when zoomed in
+                const radius = RADIUS * shrink, push = PUSH * shrink * soft.power;
+
+                for (const q of ripples) {q.r += RIPPLE_SPEED * shrink * step; q.power *= Math.pow(0.985, step);}
+                ripples = ripples.filter(q => q.power > 0.02);
+
+                for (const p of letters) {
+                    // --- intro: falling into place ---
+                    const k = (t - p.delay) / 500;
+                    if (k <= 0) continue;
+                    const fall = k < 1 ? -p.drop * (1 - k) * (1 - k) : 0;
+
+                    // --- where does this letter WANT to be? (0,0 = home) ---
+                    let tx = 0, ty = 0;
+                    let ax = p.hx - mx, ay = p.hy - my, d = Math.sqrt(ax * ax + ay * ay) || 0.01;
+                    if (d < radius) {                           // near the cursor: move away
+                        const f = (1 - d / radius) ** 2 * push / d;
+                        tx = ax * f; ty = ay * f;
+                    }
+                    for (const q of ripples) {                  // on a tap ring: ride the wave
+                        ax = p.hx - q.x; ay = p.hy - q.y; d = Math.sqrt(ax * ax + ay * ay) || 0.01;
+                        const off = (d - q.r) / (9 * shrink);
+                        if (off > -2.5 && off < 2.5) {
+                            const f = Math.exp(-off * off) * q.power * RIPPLE_PUSH * shrink * Math.min(1, d / 4) / d;
+                            tx += ax * f; ty += ay * f;
+                        }
+                    }
+                    // --- drift there slowly, never jump ---
+                    p.dx += (tx - p.dx) * ease;
+                    p.dy += (ty - p.dy) * ease;
+
+                    // --- "living" part: a letter sometimes flickers to its neighbour ---
+                    if (Math.random() < 0.006 * step)
+                        p.glyph = Math.max(1, Math.min(LEVELS - 1, p.level + Math.floor(Math.random() * 3) - 1));
+
+                    const x = view.x + (p.hx + p.dx) * size, y = view.y + (p.hy + p.dy + fall) * size;
+                    if (x < -w || y < -h || x > W || y > H) continue; // off screen
+                    const g = k < 1 ? 1 + Math.floor(Math.random() * (LEVELS - 1)) : p.glyph;
+                    ctx.drawImage(stamps, g * SW, 0, SW, SH, x, y, w, h);
+                }
+                requestAnimationFrame(frame);
+            }
+
+            /* ============ 7. CONTROLS ============ */
+            let drag = null, moved = 0;
+            function moveMouse(e) {
+                mouse.x = e.clientX; mouse.y = e.clientY; mouse.on = true;
+                if (soft.power < 0.05) {soft.x = mouse.x; soft.y = mouse.y;} // first touch: start here
+            }
+            canvas.addEventListener("pointermove", e => {
+                moveMouse(e);
+                if (drag) {
+                    moved += Math.abs(e.clientX - drag.x) + Math.abs(e.clientY - drag.y);
+                    target.x += e.clientX - drag.x; target.y += e.clientY - drag.y;
+                    drag = {x: e.clientX, y: e.clientY};
+                }
+            });
+            canvas.addEventListener("pointerdown", e => {
+                moveMouse(e); drag = {x: e.clientX, y: e.clientY}; moved = 0; canvas.setPointerCapture(e.pointerId);
+            });
+            canvas.addEventListener("pointerup", e => {
+                drag = null;
+                if (e.pointerType === "touch") mouse.on = false;
+                if (moved < 6) addRipple(e.clientX, e.clientY);
+            });
+            canvas.addEventListener("pointercancel", () => {drag = null; mouse.on = false;});
+            canvas.addEventListener("pointerleave", () => mouse.on = false);
+            canvas.addEventListener("dblclick", resetView);
+            canvas.addEventListener("wheel", e => {         // zoom towards the cursor
+                e.preventDefault();
+                const z = Math.max(0.6, Math.min(8, target.zoom * Math.exp(-e.deltaY * 0.0015)));
+                const r = z / target.zoom;
+                target.x = e.clientX - (e.clientX - target.x) * r;
+                target.y = e.clientY - (e.clientY - target.y) * r;
+                target.zoom = z;
+            }, {passive: false});
+            addEventListener("keydown", e => {
+                if (e.key === "r" || e.key === "R") replay();
+                if (e.key === "c" || e.key === "C") {colour = (colour + 1) % COLOURS.length; makeStamps();}
+            });
+            addEventListener("resize", resize);
+
+            function addRipple(sx, sy) {                    // a slow ring that grows from the tap
+                const size = base * view.zoom;
+                ripples.push({x: (sx - view.x) / size, y: (sy - view.y) / size, r: 0, power: 1});
+                if (ripples.length > 4) ripples.shift();      // keep it fast
+            }
+
+            /* ============ 8. START ============ */
+            const img = new Image();
+            img.onload = () => {
+                photoToLetters(img); makeStamps(); resize(); replay();
+                last = performance.now(); requestAnimationFrame(frame);
+                setTimeout(() => hint.style.opacity = 0, 8000); // hide help, clean for recording
+            };
+            img.src = PHOTO;
+        });
+    </script>
+    <script src="photo.js"></script>
+</body>
+
+</html>
